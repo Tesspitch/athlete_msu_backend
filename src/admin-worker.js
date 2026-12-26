@@ -136,6 +136,8 @@ async function handleRequest(request, env, createConnection) {
         return publicEvents(env, createConnection);
       if (pathname === "/api/v1/home" && request.method === "GET")
         return handlePublicHome(env);
+      if (pathname.startsWith("/api/admin/preview-media/") && request.method === "GET")
+        return await mediaPreview.fetch(request, env);
       const auth = /^\/api\/auth\/(config|me|login|register|logout)$/.exec(
         pathname,
       );

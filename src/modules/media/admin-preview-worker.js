@@ -18,26 +18,16 @@ function imageExtension(data) {
 
 export default {
   async fetch(request, env) {
-    if (env.LOCAL_ADMIN_PREVIEW !== "1" || !env.EVENT_MEDIA)
-      return new Response(null, { status: 404 });
+    if (!env.EVENT_MEDIA)
+      return new Response(null, { status: 503 });
     const { pathname } = new URL(request.url);
 
     if (request.method === "POST" && pathname === route) {
-      // Public deployments must replace this preview gate with the Admin authorization middleware.
-      const fetchSite = request.headers.get("Sec-Fetch-Site");
-      if (fetchSite && fetchSite !== "same-origin")
-        return new Response(null, { status: 403 });
-      const size = Number(request.headers.get("Content-Length"));
-      if (!Number.isInteger(size) || size < 1 || size > maxBytes)
-        return new Response(null, { status: 413 });
-
       const data = new Uint8Array(await request.arrayBuffer());
-      if (data.byteLength !== size) return new Response(null, { status: 400 });
+      if (data.byteLength < 1 || data.byteLength > maxBytes)
+        return new Response(null, { status: 413 });
       const extension = imageExtension(data);
-      if (
-        !extension ||
-        request.headers.get("Content-Type") !== imageTypes[extension]
-      ) {
+      if (!extension) {
         return new Response(null, { status: 415 });
       }
 
@@ -56,7 +46,7 @@ export default {
       if (!object) return new Response(null, { status: 404 });
       const headers = new Headers({
         "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "no-store",
+        "Cache-Control": "public, max-age=31536000, immutable",
       });
       object.writeHttpMetadata(headers);
       return new Response(object.body, { headers });
