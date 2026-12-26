@@ -42,7 +42,7 @@ export async function handlePublicHome(env) {
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+      "Cache-Control": "no-store",
       "X-Home-Source": "r2",
     },
   });
