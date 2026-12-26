@@ -1,0 +1,98 @@
+import { apiJson } from "../auth/request-security.js";
+import { readSmallJson } from "../auth/auth-api.js";
+
+function normalizePromptPayId(raw) {
+  if (typeof raw !== "string") return null;
+  const digits = raw.replace(/[\s-]/g, "");
+  if (!/^(?:\d{10}|\d{13}|\d{15})$/.test(digits)) return null;
+  return digits;
+}
+
+function maskPromptPayId(id) {
+  const digits = String(id || "");
+  if (digits.length < 4) return digits;
+  return `${"•".repeat(Math.max(0, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function formatRow(row) {
+  return {
+    id: Number(row.id),
+    displayName: row.displayName,
+    promptpayIdMasked: maskPromptPayId(row.promptpayId),
+    idLength: String(row.promptpayId || "").length,
+    isActive: Boolean(row.isActive),
+    createdAt: row.createdAt,
+  };
+}
+
+export async function handleAdminPromptPay(request, db, currentMember, subpath) {
+  if (subpath === "" && request.method === "GET") {
+    const rows = await db.execute(
+      `SELECT promptpay_recipient_id AS id, display_name AS displayName,
+        promptpay_id AS promptpayId, is_active AS isActive,
+        DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS createdAt
+       FROM PromptPay_Recipient
+       WHERE created_by = ?
+       ORDER BY is_active DESC, promptpay_recipient_id DESC`,
+      [currentMember.id],
+    );
+    return apiJson({ items: rows.map(formatRow) });
+  }
+
+  if (subpath === "" && request.method === "POST") {
+    const input = await readSmallJson(request);
+    const displayName = typeof input?.displayName === "string" ? input.displayName.trim() : "";
+    const promptpayId = normalizePromptPayId(input?.promptpayId);
+    if (!displayName || displayName.length > 150) {
+      return apiJson({ message: "กรุณากรอกชื่อบัญชีผู้รับ (ไม่เกิน 150 ตัวอักษร)" }, 400);
+    }
+    if (!promptpayId) {
+      return apiJson({ message: "รหัสพร้อมเพย์ต้องเป็นตัวเลข 10 หลัก (เบอร์โทร), 13 หลัก (บัตร ปชช./นิติบุคคล) หรือ 15 หลัก (e-Wallet)" }, 400);
+    }
+    const result = await db.execute(
+      `INSERT INTO PromptPay_Recipient (display_name, promptpay_id, created_by, is_active)
+       VALUES (?, ?, ?, 1)`,
+      [displayName, promptpayId, currentMember.id],
+      { fullResult: true },
+    );
+    const [created] = await db.execute(
+      `SELECT promptpay_recipient_id AS id, display_name AS displayName,
+        promptpay_id AS promptpayId, is_active AS isActive,
+        DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS createdAt
+       FROM PromptPay_Recipient
+       WHERE promptpay_recipient_id = ? AND created_by = ? LIMIT 1`,
+      [result.lastInsertId, currentMember.id],
+    );
+    return apiJson({ item: formatRow(created) }, 201);
+  }
+
+  const toggleMatch = /^\/([1-9][0-9]*)$/.exec(subpath);
+  if (toggleMatch && request.method === "PATCH") {
+    const recipientId = Number(toggleMatch[1]);
+    const input = await readSmallJson(request);
+    if (typeof input?.isActive !== "boolean") {
+      return apiJson({ message: "กรุณาระบุสถานะการใช้งาน" }, 400);
+    }
+    const result = await db.execute(
+      `UPDATE PromptPay_Recipient
+       SET is_active = ?
+       WHERE promptpay_recipient_id = ? AND created_by = ?`,
+      [input.isActive ? 1 : 0, recipientId, currentMember.id],
+      { fullResult: true },
+    );
+    if (result.rowsAffected !== 1) {
+      return apiJson({ message: "ไม่พบบัญชีพร้อมเพย์นี้ในรายการของคุณ" }, 404);
+    }
+    const [updated] = await db.execute(
+      `SELECT promptpay_recipient_id AS id, display_name AS displayName,
+        promptpay_id AS promptpayId, is_active AS isActive,
+        DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS createdAt
+       FROM PromptPay_Recipient
+       WHERE promptpay_recipient_id = ? AND created_by = ? LIMIT 1`,
+      [recipientId, currentMember.id],
+    );
+    return apiJson({ item: formatRow(updated) });
+  }
+
+  return apiJson({ message: "ไม่พบเส้นทาง" }, 404);
+}
