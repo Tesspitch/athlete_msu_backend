@@ -71,7 +71,7 @@ function stateCookieName(request, env) {
 
 function stateCookieHeader(request, env, value, maxAge = 600) {
   const secure = isLocalPreview(request, env) ? "" : "; Secure";
-  return `${stateCookieName(request, env)}=${value}; Path=/api/auth/google; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+  return `${stateCookieName(request, env)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
 }
 
 function readCookie(request, name) {
@@ -106,8 +106,31 @@ function redirectTo(location, extraHeaders = {}) {
   return new Response(null, { status: 302, headers });
 }
 
-function accountErrorRedirect(request, env, code) {
-  return redirectTo(`/account/?error=${encodeURIComponent(code)}`, {
+function allowedFrontendOrigins(env) {
+  return (env.APP_ORIGIN ?? "")
+    .split(",")
+    .map((item) => item.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+}
+
+function resolveFrontendOrigin(request, env) {
+  if (isLocalPreview(request, env)) {
+    return new URL(request.url).origin;
+  }
+  const allowed = allowedFrontendOrigins(env);
+  const referer = request.headers.get("Referer");
+  if (referer) {
+    try {
+      const refOrigin = new URL(referer).origin;
+      if (allowed.includes(refOrigin)) return refOrigin;
+    } catch {}
+  }
+  return allowed[0] || new URL(request.url).origin;
+}
+
+function accountErrorRedirect(request, env, code, returnOrigin) {
+  const base = returnOrigin || resolveFrontendOrigin(request, env);
+  return redirectTo(`${base}/account/?error=${encodeURIComponent(code)}`, {
     "Set-Cookie": stateCookieHeader(request, env, "", 0),
   });
 }
@@ -129,6 +152,7 @@ export async function handleGoogleAuth(db, request, env, action) {
     const state = randomToken();
     const nonce = randomToken();
     const codeVerifier = randomToken();
+    const returnOrigin = resolveFrontendOrigin(request, env);
     const challengeHash = new Uint8Array(
       await crypto.subtle.digest("SHA-256", encoder.encode(codeVerifier)),
     );
@@ -140,6 +164,7 @@ export async function handleGoogleAuth(db, request, env, action) {
         nonce,
         codeVerifier,
         next,
+        returnOrigin,
         exp: Math.floor(Date.now() / 1000) + 600,
       },
       sessionSecret(request, env),
@@ -257,9 +282,17 @@ export async function handleGoogleAuth(db, request, env, action) {
 
     const sessionCookieHeader = await startSession(db, request, env, member);
     const nextPath = safeNextPath(savedState.next, config.origin);
-    const finalDestination =
+    const allowed = allowedFrontendOrigins(env);
+    const targetOrigin =
+      savedState.returnOrigin && (isLocalPreview(request, env) || allowed.includes(savedState.returnOrigin))
+        ? savedState.returnOrigin
+        : resolveFrontendOrigin(request, env);
+    const finalPath =
       nextPath.startsWith("/admin/") && !isAdmin(member) ? "/" : nextPath;
-    const headers = new Headers({ Location: finalDestination, "Cache-Control": "no-store" });
+    const headers = new Headers({
+      Location: `${targetOrigin}${finalPath}`,
+      "Cache-Control": "no-store",
+    });
     headers.append("Set-Cookie", stateCookieHeader(request, env, "", 0));
     headers.append("Set-Cookie", sessionCookieHeader);
     return new Response(null, { status: 302, headers });

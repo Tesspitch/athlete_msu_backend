@@ -12,7 +12,9 @@ import { handleMaster, handleMemberArea } from "./modules/member/member-api.js";
 import {
   HTTPSRequired,
   apiJson,
+  corsHeaders,
   permitsWrite,
+  withCors,
 } from "./modules/auth/request-security.js";
 import { isAdmin, sessionMember } from "./modules/auth/sessions.js";
 
@@ -101,7 +103,35 @@ export function createAdminWorker(createConnection = connect) {
     },
 
     async fetch(request, env) {
+      if (request.method === "OPTIONS") {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            ...corsHeaders(request, env),
+            "Access-Control-Max-Age": "86400",
+          },
+        });
+      }
+      const response = await handleRequest(request, env, createConnection);
+      return withCors(response, request, env);
+    },
+  };
+}
+
+async function handleRequest(request, env, createConnection) {
       const { pathname } = new URL(request.url);
+      if ((pathname === "/health" || pathname === "/api/health") && request.method === "GET") {
+        return apiJson({
+          ok: true,
+          service: "ath-msu-api",
+          timestamp: new Date().toISOString(),
+          r2: {
+            eventMedia: Boolean(env.EVENT_MEDIA),
+            paymentSlips: Boolean(env.PAYMENT_SLIPS),
+          },
+          dbConfigured: Boolean(env.DATABASE_URL?.trim()),
+        });
+      }
       if (pathname === "/api/v1/events" && request.method === "GET")
         return publicEvents(env, createConnection);
       if (pathname === "/api/v1/home" && request.method === "GET")
@@ -363,8 +393,6 @@ export function createAdminWorker(createConnection = connect) {
           503,
         );
       }
-    },
-  };
 }
 
 export default createAdminWorker();

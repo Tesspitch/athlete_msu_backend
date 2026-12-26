@@ -27,8 +27,10 @@ function cookieName(request, env) {
 }
 
 export function sessionCookie(request, env, token = "", maxAge = duration) {
-  const secure = isLocalPreview(request, env) ? "" : "; Secure";
-  return `${cookieName(request, env)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+  if (isLocalPreview(request, env)) {
+    return `${cookieName(request, env)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+  }
+  return `${cookieName(request, env)}=${token}; Path=/; HttpOnly; SameSite=None; Secure; Max-Age=${maxAge}`;
 }
 
 function rawTokenFrom(request, env) {
