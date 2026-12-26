@@ -242,11 +242,11 @@ export function normalizeEvent(input) {
       typeof key !== "string" ||
       !mediaKeyPattern.test(key) ||
       typeof src !== "string" ||
-      !src.startsWith("/api/admin/preview-media/")
+      !src.includes("/api/admin/preview-media/")
     ) {
       throw new AdminInputError("รูปปกกิจกรรมต้องมาจากการอัปโหลดผ่านระบบ");
     }
-    coverImage = { mediaKey: key, src };
+    coverImage = { mediaKey: key, src: `/api/admin/preview-media/${key}` };
     mediaKeys.add(key);
   }
 

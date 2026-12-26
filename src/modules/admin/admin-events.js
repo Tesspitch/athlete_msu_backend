@@ -83,6 +83,7 @@ export async function handleAdminEvents(request, env, db, member) {
       {
         message:
           "อ่านหรือบันทึกข้อมูลไม่สำเร็จ กรุณาตรวจการเชื่อมต่อและโครงสร้าง TiDB",
+        detail: error?.message ? String(error.message).slice(0, 180) : undefined,
       },
       503,
     );

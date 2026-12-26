@@ -415,7 +415,7 @@ async function saveDetail(tx, eventId, event, media) {
       (await insert(
         tx,
         "INSERT INTO Media (object_key, mime_type, file_size) VALUES (?, ?, ?)",
-        [object.key, object.httpMetadata?.contentType, object.size],
+        [object.key, object.httpMetadata?.contentType || "image/webp", Number(object.size || 0)],
       ));
     await tx.execute(
       "INSERT INTO Detail_Media (evt_detail_id, media_id) VALUES (?, ?)",
