@@ -1,3 +1,4 @@
+import { isAdmin } from "../auth/sessions.js";
 import { AdminInputError, normalizeEvent, uuidPattern } from "./event-input.js";
 import { readCatalog, readEvents, writeEvent } from "./event-store.js";
 import { handleSlipReview } from "./slip-review.js";
@@ -42,9 +43,10 @@ export async function handleAdminEvents(request, env, db, member) {
   }
 
   try {
+    const ownerScope = isAdmin(member) ? null : member.id;
     if (method === "GET") {
       if (pathname === catalogPath) return json(await readCatalog(db));
-      const events = await readEvents(db, uuid, member.id);
+      const events = await readEvents(db, uuid, ownerScope);
       if (uuid && !events.length) return json({ message: "ไม่พบกิจกรรม" }, 404);
       return json(uuid ? events[0] : { events });
     }
@@ -60,6 +62,12 @@ export async function handleAdminEvents(request, env, db, member) {
       return json({ message: "ข้อมูล JSON ไม่ถูกต้อง" }, 400);
     }
     const event = normalizeEvent(input);
+    if (!isAdmin(member) && event.status === "CANCELLED") {
+      throw new AdminInputError(
+        "เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้นที่สามารถยกเลิกการจัดกิจกรรมได้",
+        403,
+      );
+    }
     const media = await Promise.all(
       event.mediaKeys.map((key) => env.EVENT_MEDIA?.head(key)),
     );
@@ -68,8 +76,8 @@ export async function handleAdminEvents(request, env, db, member) {
         "ไม่พบรูปที่อ้างถึงใน R2 กรุณาอัปโหลดรูปอีกครั้ง",
       );
 
-    const savedUuid = await writeEvent(db, uuid, event, member.id, media);
-    const [saved] = await readEvents(db, savedUuid, member.id);
+    const savedUuid = await writeEvent(db, uuid, event, member, media);
+    const [saved] = await readEvents(db, savedUuid, ownerScope);
     return json(saved, uuid ? 200 : 201);
   } catch (error) {
     if (error instanceof AdminInputError)

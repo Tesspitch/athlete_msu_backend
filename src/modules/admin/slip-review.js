@@ -1,4 +1,5 @@
 import { apiJson } from "../auth/request-security.js";
+import { isAdmin } from "../auth/sessions.js";
 import { imageExtension, imageTypes } from "../media/image-file.js";
 import { AdminInputError, integerId, uuidPattern } from "./event-input.js";
 import { nextBibNumber } from "../event/bib.js";
@@ -34,14 +35,22 @@ async function readSlipImage(env, key, headerOnly = false) {
   return { bytes, type: imageTypes[extension] };
 }
 
-async function serveSlip(db, env, eventId, registrationId, slipId, memberId) {
+async function serveSlip(db, env, eventId, registrationId, slipId, ownerId) {
   const [slip] = await db.execute(
-    `SELECT s.slip_object_key AS objectKey
-    FROM Slip s JOIN Payment p ON p.payment_id = s.payment_id
-    JOIN Event_Regis r ON r.evt_regis_id = p.event_regis_id
-    JOIN Event_Item i ON i.evt_item_id = r.evt_item_id JOIN \`Event\` e ON e.evt_id = i.evt_id
-    WHERE e.evt_uuid = ? AND e.mem_id = ? AND r.evt_regis_id = ? AND s.slip_id = ?`,
-    [eventId, memberId, registrationId, slipId],
+    ownerId == null
+      ? `SELECT s.slip_object_key AS objectKey
+         FROM Slip s JOIN Payment p ON p.payment_id = s.payment_id
+         JOIN Event_Regis r ON r.evt_regis_id = p.event_regis_id
+         JOIN Event_Item i ON i.evt_item_id = r.evt_item_id JOIN \`Event\` e ON e.evt_id = i.evt_id
+         WHERE e.evt_uuid = ? AND r.evt_regis_id = ? AND s.slip_id = ?`
+      : `SELECT s.slip_object_key AS objectKey
+         FROM Slip s JOIN Payment p ON p.payment_id = s.payment_id
+         JOIN Event_Regis r ON r.evt_regis_id = p.event_regis_id
+         JOIN Event_Item i ON i.evt_item_id = r.evt_item_id JOIN \`Event\` e ON e.evt_id = i.evt_id
+         WHERE e.evt_uuid = ? AND e.mem_id = ? AND r.evt_regis_id = ? AND s.slip_id = ?`,
+    ownerId == null
+      ? [eventId, registrationId, slipId]
+      : [eventId, ownerId, registrationId, slipId],
   );
   if (!slip) throw new AdminInputError("ไม่พบสลิปของใบสมัครนี้", 404);
   const { bytes, type } = await readSlipImage(env, slip.objectKey);
@@ -63,18 +72,26 @@ async function reviewSlip(
   eventId,
   registrationId,
   slipId,
-  memberId,
+  ownerId,
   decision,
 ) {
   const tx = await db.begin();
   try {
     const [registration] = await tx.execute(
-      `SELECT r.regis_status AS status, r.bib_number AS bibNumber, i.evt_id AS eventId
-      FROM Event_Regis r
-      JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
-      JOIN \`Event\` e ON e.evt_id = i.evt_id
-      WHERE r.evt_regis_id = ? AND e.evt_uuid = ? AND e.mem_id = ? FOR UPDATE`,
-      [registrationId, eventId, memberId],
+      ownerId == null
+        ? `SELECT r.regis_status AS status, r.bib_number AS bibNumber, i.evt_id AS eventId
+           FROM Event_Regis r
+           JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
+           JOIN \`Event\` e ON e.evt_id = i.evt_id
+           WHERE r.evt_regis_id = ? AND e.evt_uuid = ? FOR UPDATE`
+        : `SELECT r.regis_status AS status, r.bib_number AS bibNumber, i.evt_id AS eventId
+           FROM Event_Regis r
+           JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
+           JOIN \`Event\` e ON e.evt_id = i.evt_id
+           WHERE r.evt_regis_id = ? AND e.evt_uuid = ? AND e.mem_id = ? FOR UPDATE`,
+      ownerId == null
+        ? [registrationId, eventId]
+        : [registrationId, eventId, ownerId],
     );
     if (!registration)
       throw new AdminInputError("ไม่พบใบสมัครของกิจกรรมนี้", 404);
@@ -170,8 +187,9 @@ export async function handleSlipReview(
     return apiJson({ message: "ไม่รองรับวิธีเรียกนี้" }, 405);
   }
   try {
+    const ownerScope = isAdmin(member) ? null : member.id;
     if (action === "image")
-      return await serveSlip(db, env, eventId, registrationId, slipId, member.id);
+      return await serveSlip(db, env, eventId, registrationId, slipId, ownerScope);
     return apiJson(
       await reviewSlip(
         db,
@@ -179,7 +197,7 @@ export async function handleSlipReview(
         eventId,
         registrationId,
         slipId,
-        member.id,
+        ownerScope,
         decisions[action],
       ),
     );

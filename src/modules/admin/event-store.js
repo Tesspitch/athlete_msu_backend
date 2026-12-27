@@ -3,7 +3,9 @@ import { validateAgeGroups } from "../event/age-group.js";
 
 const eventSelect = `
   SELECT e.evt_id, e.evt_uuid AS id, e.evt_name AS title, e.event_status AS status,
+    e.mem_id AS ownerId, om.mem_name AS organizerName,
     e.promptpay_recipient_id AS promptpayRecipientId,
+    opr.display_name AS promptpayDisplayName,
     DATE_FORMAT(COALESCE(e.update_at, e.create_at), '%Y-%m-%d %H:%i:%s') AS revision,
     l.locate_name AS location, l.lat, l.\`long\`, d.description,
     COALESCE(d.age_calc_rule, 'YEAR_DIFF') AS ageCalcRule,
@@ -12,6 +14,8 @@ const eventSelect = `
     DATE_FORMAT(DATE_ADD(d.regis_start, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS registrationStartsAt,
     DATE_FORMAT(DATE_ADD(d.regis_end, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS registrationEndsAt
   FROM \`Event\` e
+  LEFT JOIN Member om ON om.mem_id = e.mem_id
+  LEFT JOIN PromptPay_Recipient opr ON opr.promptpay_recipient_id = e.promptpay_recipient_id
   LEFT JOIN Event_Detail d ON d.evt_id = e.evt_id
   LEFT JOIN Location l ON l.locate_id = d.locate_id`;
 
@@ -422,16 +426,59 @@ async function saveDetail(tx, eventId, event, media) {
   }
 }
 
-export async function writeEvent(db, uuid, event, memberId, media) {
+export async function writeEvent(db, uuid, event, actor, media) {
+  const memberId = typeof actor === "object" ? actor.id : actor;
+  const adminOverride = typeof actor === "object" && actor?.roleName === "ADMIN";
   const tx = await db.begin();
   let publicId = uuid;
   try {
     let eventId;
+    let eventOwnerId = memberId;
+    if (!adminOverride && event.status === "CANCELLED") {
+      throw new AdminInputError(
+        "เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้นที่สามารถยกเลิกการจัดกิจกรรมได้",
+        403,
+      );
+    }
+    if (uuid) {
+      const [existing] = await tx.execute(
+        adminOverride
+          ? `SELECT evt_id, mem_id AS ownerId, event_status AS currentStatus,
+              DATE_FORMAT(COALESCE(update_at, create_at), '%Y-%m-%d %H:%i:%s') AS revision
+             FROM \`Event\` WHERE evt_uuid = ? FOR UPDATE`
+          : `SELECT evt_id, mem_id AS ownerId, event_status AS currentStatus,
+              DATE_FORMAT(COALESCE(update_at, create_at), '%Y-%m-%d %H:%i:%s') AS revision
+             FROM \`Event\` WHERE evt_uuid = ? AND mem_id = ? FOR UPDATE`,
+        adminOverride ? [uuid] : [uuid, memberId],
+      );
+      if (!existing) throw new AdminInputError("ไม่พบกิจกรรม", 404);
+      if (existing.revision !== event.revision)
+        throw new AdminInputError(
+          "กิจกรรมถูกแก้ไขแล้ว กรุณาเปิดข้อมูลล่าสุดก่อนบันทึก",
+          409,
+        );
+      if (!adminOverride && existing.currentStatus !== "DRAFT" && event.status === "DRAFT") {
+        const [hasReg] = await tx.execute(
+          `SELECT r.evt_regis_id FROM Event_Regis r
+           JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
+           WHERE i.evt_id = ? AND r.regis_status <> 'CANCELLED' LIMIT 1`,
+          [existing.evt_id],
+        );
+        if (hasReg) {
+          throw new AdminInputError(
+            "กิจกรรมที่มีผู้สมัครแล้วไม่สามารถซ่อนกลับเป็นแบบร่างได้ กรุณาติดต่อผู้ดูแลระบบ",
+            403,
+          );
+        }
+      }
+      eventId = existing.evt_id;
+      eventOwnerId = existing.ownerId;
+    }
     if (event.promptpayRecipientId != null) {
       const [ownedRecipient] = await tx.execute(
         `SELECT promptpay_recipient_id FROM PromptPay_Recipient
-         WHERE promptpay_recipient_id = ? AND created_by = ? AND is_active = 1 LIMIT 1`,
-        [event.promptpayRecipientId, memberId],
+         WHERE promptpay_recipient_id = ? AND created_by IN (?, ?) AND is_active = 1 LIMIT 1`,
+        [event.promptpayRecipientId, memberId, eventOwnerId],
       );
       if (!ownedRecipient) {
         throw new AdminInputError(
@@ -441,18 +488,6 @@ export async function writeEvent(db, uuid, event, memberId, media) {
       }
     }
     if (uuid) {
-      const [existing] = await tx.execute(
-        `SELECT evt_id, DATE_FORMAT(COALESCE(update_at, create_at), '%Y-%m-%d %H:%i:%s') AS revision
-        FROM \`Event\` WHERE evt_uuid = ? AND mem_id = ? FOR UPDATE`,
-        [uuid, memberId],
-      );
-      if (!existing) throw new AdminInputError("ไม่พบกิจกรรม", 404);
-      if (existing.revision !== event.revision)
-        throw new AdminInputError(
-          "กิจกรรมถูกแก้ไขแล้ว กรุณาเปิดข้อมูลล่าสุดก่อนบันทึก",
-          409,
-        );
-      eventId = existing.evt_id;
       await tx.execute(
         `UPDATE \`Event\` SET evt_name = ?, event_status = ?, promptpay_recipient_id = ?,
         update_at = GREATEST(UTC_TIMESTAMP(), DATE_ADD(COALESCE(update_at, create_at), INTERVAL 1 SECOND))
