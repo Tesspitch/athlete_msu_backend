@@ -68,6 +68,10 @@ export function isAdmin(member) {
   return member?.roleName === "ADMIN";
 }
 
+export function canManageEvents(member) {
+  return member?.roleName === "ADMIN" || member?.roleName === "MEMBER";
+}
+
 export async function revokeSession(db, request, env) {
   const payload = await verifiedPayloadFrom(request, env);
   if (payload) {

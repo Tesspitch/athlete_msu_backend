@@ -162,6 +162,12 @@ async function listMyRegistrations(db, memberId) {
       r.bib_number AS bibNumber, r.regis_status AS registrationStatus,
       CONCAT(dp.firstname, ' ', dp.lastname) AS athleteName,
       p.amount, ps.status AS paymentStatus,
+      CASE
+        WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
+        WHEN ed.regis_start IS NOT NULL AND UTC_TIMESTAMP() < ed.regis_start THEN 'UPCOMING'
+        WHEN ed.regis_end IS NOT NULL AND UTC_TIMESTAMP() > ed.regis_end THEN 'CLOSED'
+        ELSE 'OPEN'
+      END AS registrationState,
       DATE_FORMAT(r.create_at, '%Y-%m-%dT%H:%i:%sZ') AS registeredAt
     FROM Event_Regis r
     JOIN Member_DataPack dp ON dp.memdp_id = r.memdp_id
@@ -198,6 +204,7 @@ export async function handleMemberArea(db, request, member, subpath) {
         email: row.email,
         roleName: row.roleName,
         isAdmin: row.roleName === "ADMIN",
+        canManageEvents: row.roleName === "ADMIN" || row.roleName === "MEMBER",
       });
     }
     if (request.method === "PATCH") {
@@ -207,7 +214,12 @@ export async function handleMemberArea(db, request, member, subpath) {
         return apiJson({ message: "กรุณากรอกชื่อที่แสดง (ไม่เกิน 150 ตัวอักษร)" }, 400);
       }
       await db.execute("UPDATE Member SET mem_name = ? WHERE mem_id = ?", [name, member.id]);
-      return apiJson({ name, isAdmin: member.roleName === "ADMIN" });
+      return apiJson({
+        name,
+        roleName: member.roleName,
+        isAdmin: member.roleName === "ADMIN",
+        canManageEvents: member.roleName === "ADMIN" || member.roleName === "MEMBER",
+      });
     }
     return apiJson({ message: "ไม่รองรับวิธีเรียกนี้" }, 405);
   }

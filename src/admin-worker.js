@@ -16,7 +16,7 @@ import {
   permitsWrite,
   withCors,
 } from "./modules/auth/request-security.js";
-import { isAdmin, sessionMember } from "./modules/auth/sessions.js";
+import { canManageEvents, isAdmin, sessionMember } from "./modules/auth/sessions.js";
 
 function databaseConnection(env, createConnection) {
   const url = env.DATABASE_URL?.trim();
@@ -40,7 +40,12 @@ async function publicEvents(env, createConnection) {
         DATE_FORMAT(DATE_ADD(d.regis_end, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS registrationEndsAt,
         l.locate_name AS location, l.locate_name AS description, d.description AS detailJson,
         m.mem_name AS organizerName,
-        d.regis_start <= UTC_TIMESTAMP() AND (d.regis_end IS NULL OR d.regis_end > UTC_TIMESTAMP()) AS registrationOpen
+        CASE
+          WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
+          WHEN UTC_TIMESTAMP() < d.regis_start THEN 'UPCOMING'
+          WHEN d.regis_end IS NOT NULL AND UTC_TIMESTAMP() > d.regis_end THEN 'CLOSED'
+          ELSE 'OPEN'
+        END AS registrationState
         FROM \`Event\` e JOIN Event_Detail d ON d.evt_id = e.evt_id
         JOIN Location l ON l.locate_id = d.locate_id
         JOIN Member m ON m.mem_id = e.mem_id
@@ -73,7 +78,8 @@ async function publicEvents(env, createConnection) {
       } catch {}
       return {
         ...row,
-        registrationOpen: Boolean(row.registrationOpen) && row.status === "PUBLISHED",
+        registrationState: row.registrationState || "CLOSED",
+        registrationOpen: row.registrationState === "OPEN" && row.status === "PUBLISHED",
         coverImage,
         distances: distanceMap.get(String(evt_id)) ?? [],
       };
@@ -193,17 +199,22 @@ async function handleRequest(request, env, createConnection) {
         if (memberArea) return await handleMemberArea(db, request, member, memberArea[1]);
         if (regisPay) return await handleRegistrationPay(request, env, db, member, regisPay[1]);
         if (admin) {
-          if (!isAdmin(member))
-            return apiJson({ message: "ต้องใช้บัญชีผู้ดูแล" }, 403);
-          if (pathname.startsWith("/api/admin/preview-media"))
-            return await mediaPreview.fetch(request, env);
-          if (pathname === "/api/admin/home")
+          if (!canManageEvents(member))
+            return apiJson({ message: "ต้องใช้บัญชีสมาชิกผู้จัดงาน (MEMBER) หรือผู้ดูแลระบบ (ADMIN)" }, 403);
+          if (pathname === "/api/admin/home") {
+            if (!isAdmin(member))
+              return apiJson({ message: "เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้น" }, 403);
             return await handleAdminHome(request, env);
-          if (pathname === "/api/admin/promptpay" || pathname.startsWith("/api/admin/promptpay/")) {
-            return await handleAdminPromptPay(request, db, member, pathname.slice("/api/admin/promptpay".length));
           }
           if (pathname === "/api/admin/members" || pathname.startsWith("/api/admin/members/")) {
+            if (!isAdmin(member))
+              return apiJson({ message: "เฉพาะผู้ดูแลระบบ (ADMIN) เท่านั้น" }, 403);
             return await handleAdminMembers(request, db, member, pathname.slice("/api/admin/members".length));
+          }
+          if (pathname.startsWith("/api/admin/preview-media"))
+            return await mediaPreview.fetch(request, env);
+          if (pathname === "/api/admin/promptpay" || pathname.startsWith("/api/admin/promptpay/")) {
+            return await handleAdminPromptPay(request, db, member, pathname.slice("/api/admin/promptpay".length));
           }
           return await handleAdminEvents(request, env, db, member);
         }
@@ -254,7 +265,12 @@ async function handleRequest(request, env, createConnection) {
           DATE_FORMAT(DATE_ADD(d.end_at, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS endsAt,
           DATE_FORMAT(DATE_ADD(d.regis_start, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS registrationStartsAt,
           DATE_FORMAT(DATE_ADD(d.regis_end, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS registrationEndsAt,
-          d.regis_start <= UTC_TIMESTAMP() AND (d.regis_end IS NULL OR d.regis_end > UTC_TIMESTAMP()) AS registrationOpen,
+          CASE
+            WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
+            WHEN UTC_TIMESTAMP() < d.regis_start THEN 'UPCOMING'
+            WHEN d.regis_end IS NOT NULL AND UTC_TIMESTAMP() > d.regis_end THEN 'CLOSED'
+            ELSE 'OPEN'
+          END AS registrationState,
           l.locate_name AS location, d.description AS detailJson,
           COALESCE(d.age_calc_rule, 'YEAR_DIFF') AS ageCalcRule,
           m.mem_name AS organizerName
@@ -281,9 +297,10 @@ async function handleRequest(request, env, createConnection) {
         const { detailJson, ...event } = eventRow;
         event.coverImage = coverImage;
         event.description = description;
-        event.registrationOpen = Boolean(event.registrationOpen) && event.status === "PUBLISHED";
+        event.registrationState = event.registrationState || "CLOSED";
+        event.registrationOpen = event.registrationState === "OPEN" && event.status === "PUBLISHED";
 
-        const [rawDistances, rawAgeGroups, rawAccessories, rawProfiles] = await Promise.all([
+        const [rawDistances, rawAgeGroups, rawAccessories, rawProfiles, rawExistingRegis] = await Promise.all([
           db.execute(
             `SELECT i.evt_item_id AS id, i.distance AS name, i.price, i.capacity,
             i.capacity_count AS registeredCount,
@@ -327,6 +344,19 @@ async function handleRequest(request, env, createConnection) {
                 [member.id],
               )
             : Promise.resolve([]),
+          member
+            ? db.execute(
+                `SELECT DISTINCT p.memdp_id AS profileId, r.evt_item_id AS distanceId
+                 FROM Member_DataPack p
+                 JOIN Event_Regis r ON r.regis_status NOT IN ('CANCELLED', 'EXPIRED')
+                 JOIN Member_DataPack rdp ON rdp.memdp_id = r.memdp_id
+                 JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
+                 JOIN \`Event\` e ON e.evt_id = i.evt_id
+                 WHERE p.mem_id = ? AND e.evt_uuid = ?
+                   AND (r.memdp_id = p.memdp_id OR (p.nid <> '' AND rdp.nid = p.nid))`,
+                [member.id, registration[1]],
+              )
+            : Promise.resolve([]),
         ]);
 
         const ageGroupsByDistance = new Map();
@@ -363,10 +393,17 @@ async function handleRequest(request, env, createConnection) {
           price: String(d.price),
           capacity: d.capacity == null ? null : Number(d.capacity),
           registeredCount: Number(d.registeredCount || 0),
-          available: Boolean(d.available),
+          available: Number(d.available) === 1,
           ageGroups: ageGroupsByDistance.get(String(d.id)) ?? [],
           accessories: accByDistance.get(String(d.id)) ?? [],
         }));
+
+        const regDistByProfile = new Map();
+        for (const row of rawExistingRegis) {
+          const pKey = String(row.profileId);
+          if (!regDistByProfile.has(pKey)) regDistByProfile.set(pKey, []);
+          regDistByProfile.get(pKey).push(String(row.distanceId));
+        }
 
         const profiles = rawProfiles.map((p) => {
           const digits = String(p.tel || "").replace(/\D/g, "");
@@ -378,6 +415,7 @@ async function handleRequest(request, env, createConnection) {
             telMasked,
             genderId: p.genderId == null ? null : String(p.genderId),
             genderName: p.genderName ?? "",
+            registeredDistanceIds: regDistByProfile.get(String(p.id)) ?? [],
           };
         });
         return apiJson({ event, distances, profiles, authenticated: Boolean(member) });

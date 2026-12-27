@@ -273,11 +273,9 @@ async function syncAgeGroups(tx, distanceId, ageGroups, validGenderIds) {
 }
 
 async function syncDistances(tx, eventId, distances) {
-  const [typesRows, sizeRows, genderRows] = await Promise.all([
-    tx.execute("SELECT acc_type_id FROM Acc_Type"),
-    tx.execute("SELECT size_id, size_name FROM Size ORDER BY size_id"),
-    tx.execute("SELECT gender_id FROM Gender"),
-  ]);
+  const typesRows = await tx.execute("SELECT acc_type_id FROM Acc_Type");
+  const sizeRows = await tx.execute("SELECT size_id, size_name FROM Size ORDER BY size_id");
+  const genderRows = await tx.execute("SELECT gender_id FROM Gender");
   const types = new Set(typesRows.map(({ acc_type_id }) => String(acc_type_id)));
   const validGenderIds = new Set(genderRows.map(({ gender_id }) => String(gender_id)));
   const sizes = new Map();

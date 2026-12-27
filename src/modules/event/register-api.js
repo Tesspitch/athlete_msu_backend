@@ -42,7 +42,12 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
           e.promptpay_recipient_id AS promptpayRecipientId,
           COALESCE(d.age_calc_rule, 'YEAR_DIFF') AS ageCalcRule,
           DATE_FORMAT(DATE_ADD(d.start_at, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS startsAt,
-          d.regis_start <= UTC_TIMESTAMP() AND (d.regis_end IS NULL OR d.regis_end > UTC_TIMESTAMP()) AS registrationOpen
+          CASE
+            WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
+            WHEN UTC_TIMESTAMP() < d.regis_start THEN 'UPCOMING'
+            WHEN d.regis_end IS NOT NULL AND UTC_TIMESTAMP() > d.regis_end THEN 'CLOSED'
+            ELSE 'OPEN'
+          END AS registrationState
         FROM \`Event\` e
         JOIN Event_Detail d ON d.evt_id = e.evt_id
         WHERE e.evt_uuid = ? LIMIT 1`,
@@ -56,7 +61,7 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
         [eventUuid, distanceId],
       ),
       db.execute(
-        `SELECT memdp_id AS id, gender_id AS genderId, DATE_FORMAT(birthday, '%Y-%m-%d') AS birthday
+        `SELECT memdp_id AS id, nid, gender_id AS genderId, DATE_FORMAT(birthday, '%Y-%m-%d') AS birthday
         FROM Member_DataPack WHERE memdp_id = ? AND mem_id = ? LIMIT 1`,
         [profileId, member.id],
       ),
@@ -76,8 +81,11 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
     if (!event || event.status !== "PUBLISHED") {
       return apiJson({ message: "ไม่พบกิจกรรมที่เปิดรับสมัคร" }, 404);
     }
-    if (!event.registrationOpen) {
-      return apiJson({ message: "กิจกรรมนี้ไม่อยู่ในช่วงเวลาเปิดรับสมัคร" }, 409);
+    if (event.registrationState === "UPCOMING") {
+      return apiJson({ code: "REGISTRATION_NOT_OPEN", message: "ยังไม่ถึงวันและเวลาเปิดรับสมัครของกิจกรรมนี้" }, 409);
+    }
+    if (event.registrationState !== "OPEN") {
+      return apiJson({ code: "REGISTRATION_CLOSED", message: "กิจกรรมนี้ปิดรับสมัครแล้ว" }, 409);
     }
     const distance = distanceRows[0];
     if (!distance) {
@@ -86,6 +94,27 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
     const profile = profileRows[0];
     if (!profile) {
       return apiJson({ message: "ไม่พบข้อมูลผู้สมัครในบัญชีของคุณ" }, 404);
+    }
+
+    const cleanNid = String(profile.nid || "").trim();
+    const existingRegis = await db.execute(
+      `SELECT r.evt_regis_id
+       FROM Event_Regis r
+       JOIN Member_DataPack dp ON dp.memdp_id = r.memdp_id
+       WHERE r.evt_item_id = ?
+         AND r.regis_status NOT IN ('CANCELLED', 'EXPIRED')
+         AND (r.memdp_id = ? OR (? <> '' AND dp.nid = ?))
+       LIMIT 1`,
+      [distanceId, profile.id, cleanNid, cleanNid],
+    );
+    if (existingRegis.length > 0) {
+      return apiJson(
+        {
+          code: "DUPLICATE_REGISTRATION",
+          message: `ผู้สมัครรายนี้ได้ลงสมัครในระยะ ${distance.name} ไปแล้ว`,
+        },
+        409,
+      );
     }
 
     let matchedAgeGroup = null;
@@ -142,7 +171,7 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
 
       if (verification.duplicate) {
         return apiJson(
-          { message: "สลิปนี้ถูกใช้งานไปแล้ว กรุณาแนบสลิปใหม่" },
+          { code: "DUPLICATE_SLIP", message: "สลิปนี้ถูกใช้งานไปแล้ว กรุณาแนบสลิปใหม่" },
           409,
         );
       }
@@ -192,6 +221,20 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
     let registrationId;
     let assignedBib = null;
     try {
+      const dupInTx = await tx.execute(
+        `SELECT r.evt_regis_id
+         FROM Event_Regis r
+         JOIN Member_DataPack dp ON dp.memdp_id = r.memdp_id
+         WHERE r.evt_item_id = ?
+           AND r.regis_status NOT IN ('CANCELLED', 'EXPIRED')
+           AND (r.memdp_id = ? OR (? <> '' AND dp.nid = ?))
+         LIMIT 1 FOR UPDATE`,
+        [distanceId, profile.id, cleanNid, cleanNid],
+      );
+      if (dupInTx.length > 0) {
+        throw new AdminInputError(`ผู้สมัครรายนี้ได้ลงสมัครในระยะ ${distance.name} ไปแล้ว`, 409);
+      }
+
       const capacityUpdate = await tx.execute(
         `UPDATE Event_Item
          SET capacity_count = capacity_count + 1, update_at = UTC_TIMESTAMP()
@@ -314,11 +357,19 @@ export async function handleRegistrationPay(request, env, db, member, registrati
       `SELECT r.evt_regis_id AS id, r.regis_status AS registrationStatus, r.bib_number AS bibNumber,
         i.evt_id AS eventId,
         p.payment_id AS paymentId, p.amount, ps.status AS paymentStatus,
-        e.promptpay_recipient_id AS promptpayRecipientId
+        e.promptpay_recipient_id AS promptpayRecipientId,
+        e.event_status AS eventStatus,
+        CASE
+          WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
+          WHEN UTC_TIMESTAMP() < ed.regis_start THEN 'UPCOMING'
+          WHEN ed.regis_end IS NOT NULL AND UTC_TIMESTAMP() > ed.regis_end THEN 'CLOSED'
+          ELSE 'OPEN'
+        END AS registrationState
        FROM Event_Regis r
        JOIN Member_DataPack dp ON dp.memdp_id = r.memdp_id
        JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
        JOIN \`Event\` e ON e.evt_id = i.evt_id
+       JOIN Event_Detail ed ON ed.evt_id = e.evt_id
        LEFT JOIN (SELECT event_regis_id, MAX(payment_id) AS payment_id FROM Payment GROUP BY event_regis_id) lp
          ON lp.event_regis_id = r.evt_regis_id
        LEFT JOIN Payment p ON p.payment_id = lp.payment_id
@@ -329,6 +380,12 @@ export async function handleRegistrationPay(request, env, db, member, registrati
     );
 
     if (!row) return apiJson({ message: "ไม่พบรายการสมัครในบัญชีของคุณ" }, 404);
+    if (row.registrationState === "UPCOMING") {
+      return apiJson({ code: "REGISTRATION_NOT_OPEN", message: "ยังไม่ถึงวันและเวลาเปิดรับสมัครของกิจกรรมนี้" }, 409);
+    }
+    if (row.registrationState !== "OPEN") {
+      return apiJson({ code: "REGISTRATION_CLOSED", message: "หมดเวลารับสมัคร/ชำระเงินของกิจกรรมนี้แล้ว" }, 409);
+    }
     if (row.registrationStatus !== "PENDING_PAYMENT") {
       return apiJson({ message: "รายการนี้ไม่อยู่ในสถานะรอชำระเงิน" }, 409);
     }
@@ -355,7 +412,7 @@ export async function handleRegistrationPay(request, env, db, member, registrati
     });
     if (verification.duplicate) {
       return apiJson(
-        { message: "สลิปนี้ถูกใช้งานไปแล้ว กรุณาแนบสลิปใหม่" },
+        { code: "DUPLICATE_SLIP", message: "สลิปนี้ถูกใช้งานไปแล้ว กรุณาแนบสลิปใหม่" },
         409,
       );
     }

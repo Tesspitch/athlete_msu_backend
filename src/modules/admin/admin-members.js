@@ -22,8 +22,8 @@ export async function handleAdminMembers(request, db, currentMember, subpath) {
       rows = await db.execute(
         `SELECT m.mem_id AS id, m.mem_name AS name, m.username AS email, r.role_name AS roleName
          FROM Member m JOIN \`Role\` r ON r.role_id = m.role_id
-         WHERE BINARY r.role_name = 'ADMIN'
-         ORDER BY m.mem_id DESC
+         WHERE BINARY r.role_name IN ('ADMIN', 'MEMBER')
+         ORDER BY (r.role_name = 'ADMIN') DESC, m.mem_id DESC
          LIMIT 50`,
       );
     }

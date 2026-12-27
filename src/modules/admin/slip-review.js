@@ -49,7 +49,7 @@ async function serveSlip(db, env, eventId, registrationId, slipId, memberId) {
     headers: {
       "Content-Type": type,
       "Cache-Control": "private, no-store",
-      "Cross-Origin-Resource-Policy": "same-origin",
+      "Cross-Origin-Resource-Policy": "cross-origin",
       "Content-Security-Policy":
         "default-src 'none'; frame-ancestors 'none'; sandbox",
       "X-Content-Type-Options": "nosniff",

@@ -2,6 +2,7 @@ import { digest, hashPassword, verifyPassword } from "./password.js";
 import { isGoogleConfigured } from "./google.js";
 import { apiJson, isLocalPreview } from "./request-security.js";
 import {
+  canManageEvents,
   isAdmin,
   revokeSession,
   sessionCookie,
@@ -104,7 +105,12 @@ export async function handleAuth(db, request, env, action) {
   if (action === "me" && request.method === "GET") {
     const member = await sessionMember(db, request, env);
     if (!member) return apiJson({ message: "กรุณาเข้าสู่ระบบ" }, 401);
-    return apiJson({ name: member.name, isAdmin: isAdmin(member) });
+    return apiJson({
+      name: member.name,
+      roleName: member.roleName,
+      isAdmin: isAdmin(member),
+      canManageEvents: canManageEvents(member),
+    });
   }
   if (action === "logout" && request.method === "POST") {
     await revokeSession(db, request, env);
@@ -193,13 +199,17 @@ export async function handleAuth(db, request, env, action) {
       "SELECT mem_id AS id FROM Member WHERE mem_uuid = ?",
       [uuid],
     );
-    return apiJson({ name, isAdmin: false }, 201, {
-      "Set-Cookie": await startSession(db, request, env, {
-        id: member.id,
-        name,
-        roleName: "GUEST",
-      }),
-    });
+    return apiJson(
+      { name, roleName: "GUEST", isAdmin: false, canManageEvents: false },
+      201,
+      {
+        "Set-Cookie": await startSession(db, request, env, {
+          id: member.id,
+          name,
+          roleName: "GUEST",
+        }),
+      },
+    );
   }
 
   const rows = await db.execute(
@@ -211,7 +221,16 @@ export async function handleAuth(db, request, env, action) {
   const verified = await verifyPassword(password, member?.password_hash);
   if (!member || !verified)
     return apiJson({ message: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" }, 401);
-  return apiJson({ name: member.name, isAdmin: isAdmin(member) }, 200, {
-    "Set-Cookie": await startSession(db, request, env, member),
-  });
+  return apiJson(
+    {
+      name: member.name,
+      roleName: member.roleName,
+      isAdmin: isAdmin(member),
+      canManageEvents: canManageEvents(member),
+    },
+    200,
+    {
+      "Set-Cookie": await startSession(db, request, env, member),
+    },
+  );
 }
