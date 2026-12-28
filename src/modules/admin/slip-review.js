@@ -73,6 +73,7 @@ async function reviewSlip(
   registrationId,
   slipId,
   ownerId,
+  reviewerId,
   decision,
 ) {
   const tx = await db.begin();
@@ -149,7 +150,7 @@ async function reviewSlip(
     await tx.execute(
       `UPDATE Payment SET status_id = ?, verify_by = ?, verify_at = UTC_TIMESTAMP()
       WHERE payment_id = ?`,
-      [statuses[0].status_id, memberId, payment.id],
+      [statuses[0].status_id, reviewerId, payment.id],
     );
     let bibNumber = registration.bibNumber || null;
     if (decision.registrationStatus !== registration.status) {
@@ -198,12 +199,14 @@ export async function handleSlipReview(
         registrationId,
         slipId,
         ownerScope,
+        member.id,
         decisions[action],
       ),
     );
   } catch (error) {
     if (error instanceof AdminInputError)
       return apiJson({ message: error.message }, error.status);
+    console.error("[slip-review] failed:", error?.code ?? "", error?.message ?? String(error));
     return apiJson({ message: "ตรวจสลิปไม่สำเร็จ กรุณาลองใหม่" }, 503);
   }
 }
