@@ -4,6 +4,7 @@ import { handleAdminPromptPay } from "./modules/admin/admin-promptpay.js";
 import { handleAdminAccTypes } from "./modules/admin/admin-acc-types.js";
 import { createPromptPayQr } from "./modules/payment/promptpay.js";
 import { handleEventRegister, handleRegistrationPay } from "./modules/event/register-api.js";
+import { cancelPendingRegistration } from "./modules/event/cancel-registration.js";
 import { handleAdminHome, handlePublicHome } from "./modules/cms/home-cms.js";
 import mediaPreview from "./modules/media/admin-preview-worker.js";
 import { connect } from "@tidbcloud/serverless";
@@ -166,7 +167,9 @@ async function handleRequest(request, env, createConnection) {
         /^\/api\/v1\/events\/([a-f0-9-]{36})\/register$/i.exec(pathname);
       const regisPay =
         /^\/api\/me\/registrations\/([1-9][0-9]*)\/pay$/.exec(pathname);
-      if (!auth && !googleAuth && !master && !memberArea && !admin && !registration && !paymentQr && !registerSubmit && !regisPay)
+      const regisCancel =
+        /^\/api\/me\/registrations\/([1-9][0-9]*)\/cancel$/.exec(pathname);
+      if (!auth && !googleAuth && !master && !memberArea && !admin && !registration && !paymentQr && !registerSubmit && !regisPay && !regisCancel)
         return apiJson({ message: "ไม่พบเส้นทาง" }, 404);
       if (HTTPSRequired(request, env))
         return apiJson({ message: "ต้องเชื่อมต่อผ่าน HTTPS" }, 403);
@@ -199,6 +202,14 @@ async function handleRequest(request, env, createConnection) {
         }
         if (memberArea) return await handleMemberArea(db, request, member, memberArea[1]);
         if (regisPay) return await handleRegistrationPay(request, env, db, member, regisPay[1]);
+        if (regisCancel) {
+          if (request.method !== "POST")
+            return apiJson({ message: "ไม่รองรับวิธีเรียกนี้" }, 405);
+          return await cancelPendingRegistration(db, {
+            registrationId: regisCancel[1],
+            memberId: member.id,
+          });
+        }
         if (admin) {
           if (!canManageEvents(member))
             return apiJson({ message: "ต้องใช้บัญชีสมาชิกผู้จัดงาน (MEMBER) หรือผู้ดูแลระบบ (ADMIN)" }, 403);

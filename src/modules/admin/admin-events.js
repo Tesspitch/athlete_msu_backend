@@ -2,6 +2,7 @@ import { isAdmin } from "../auth/sessions.js";
 import { AdminInputError, normalizeEvent, uuidPattern } from "./event-input.js";
 import { readCatalog, readEvents, writeEvent } from "./event-store.js";
 import { handleSlipReview } from "./slip-review.js";
+import { cancelPendingRegistration } from "../event/cancel-registration.js";
 
 const eventsPath = "/api/admin/events";
 const catalogPath = "/api/admin/catalog";
@@ -21,6 +22,23 @@ export async function handleAdminEvents(request, env, db, member) {
       pathname,
     );
   if (slip) return handleSlipReview(request, env, db, member, slip.slice(1));
+  const cancelMatch =
+    /^\/api\/admin\/events\/([^/]+)\/registrations\/([^/]+)\/cancel$/.exec(
+      pathname,
+    );
+  if (cancelMatch) {
+    if (request.method !== "POST") {
+      return json({ message: "ไม่รองรับวิธีเรียกนี้" }, 405);
+    }
+    if (!uuidPattern.test(cancelMatch[1])) {
+      return json({ message: "ไม่พบกิจกรรม" }, 404);
+    }
+    return cancelPendingRegistration(db, {
+      registrationId: cancelMatch[2],
+      eventUuid: cancelMatch[1],
+      eventOwnerId: isAdmin(member) ? null : member.id,
+    });
+  }
   const uuid = pathname.startsWith(eventsPath + "/")
     ? pathname.slice(eventsPath.length + 1)
     : undefined;
