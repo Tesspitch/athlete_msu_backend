@@ -4,7 +4,7 @@ import { readSmallJson } from "../auth/auth-api.js";
 function normalizePromptPayId(raw) {
   if (typeof raw !== "string") return null;
   const digits = raw.replace(/[\s-]/g, "");
-  if (!/^(?:\d{10}|\d{13}|\d{15})$/.test(digits)) return null;
+  if (!/^(?:0[1-9]\d{8}|\d{13}|\d{15})$/.test(digits)) return null;
   return digits;
 }
 

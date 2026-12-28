@@ -156,6 +156,7 @@ async function listMyRegistrations(db, memberId) {
   const [rows, accRows] = await Promise.all([
     db.execute(
       `SELECT r.evt_regis_id AS id, e.evt_uuid AS eventId, e.evt_name AS eventTitle,
+        e.event_status AS eventStatus,
         DATE_FORMAT(DATE_ADD(ed.start_at, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS eventStartsAt,
         l.locate_name AS location,
         i.evt_item_id AS distanceId, i.distance, i.price,

@@ -119,6 +119,16 @@ export function normalizeEvent(input) {
       "วันและเวลาสิ้นสุดต้องไม่อยู่ก่อนวันและเวลาเริ่ม",
     );
   }
+  if (registrationEndsAt && registrationEndsAt > endsAt) {
+    throw new AdminInputError(
+      "วันปิดรับสมัครต้องไม่อยู่หลังวันสิ้นสุดงาน",
+    );
+  }
+  if (registrationStartsAt > endsAt) {
+    throw new AdminInputError(
+      "วันเปิดรับสมัครต้องไม่อยู่หลังวันสิ้นสุดงาน",
+    );
+  }
   const lat = typeof input.lat === "string" ? input.lat.trim() : "";
   const long = typeof input.long === "string" ? input.long.trim() : "";
   const coordinate = /^-?\d{1,3}(?:\.\d{1,7})?$/;
@@ -169,9 +179,9 @@ export function normalizeEvent(input) {
       if (
         typeof item.capacity !== "string" ||
         (item.capacity !== "" &&
-          (!/^\d+$/.test(item.capacity) || Number(item.capacity) > 2147483647))
+          (!/^\d+$/.test(item.capacity) || Number(item.capacity) < 1 || Number(item.capacity) > 2147483647))
       ) {
-        throw new AdminInputError("โควตาต้องเป็นจำนวนเต็มที่ไม่ติดลบ");
+        throw new AdminInputError("โควตาต้องเป็นจำนวนเต็มตั้งแต่ 1 ขึ้นไป หรือเว้นว่างหากไม่จำกัด");
       }
       const ageGroups = requireDistinct(
         entries(item.ageGroups ?? [], 50).map((group, index) => {
