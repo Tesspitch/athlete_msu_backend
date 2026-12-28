@@ -286,7 +286,7 @@ async function handleRequest(request, env, createConnection) {
             WHEN d.regis_end IS NOT NULL AND UTC_TIMESTAMP() > d.regis_end THEN 'CLOSED'
             ELSE 'OPEN'
           END AS registrationState,
-          l.locate_name AS location, d.description AS detailJson,
+          l.locate_name AS location, l.lat, l.\`long\`, d.description AS detailJson,
           COALESCE(d.age_calc_rule, 'YEAR_DIFF') AS ageCalcRule,
           m.mem_name AS organizerName
           FROM \`Event\` e JOIN Event_Detail d ON d.evt_id = e.evt_id
