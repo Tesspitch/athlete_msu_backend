@@ -75,7 +75,7 @@ export async function readEvents(db, uuid, ownerId) {
     db.execute(
       `SELECT e.evt_id, r.evt_regis_id AS id, r.evt_item_id AS distanceId, r.regis_status AS registrationStatus,
         r.bib_number AS bibNumber, ag.group_name AS ageGroupName,
-        CONCAT(m.firstname, ' ', m.lastname) AS name, m.nid, g.gender_name AS genderName,
+        CONCAT(m.firstname, ' ', m.lastname) AS name, m.nid, m.tel, g.gender_name AS genderName,
         ps.status AS paymentStatus, p.amount,
         COALESCE(ppr.display_name, epr.display_name) AS recipientName,
         COALESCE(ppr.promptpay_id, epr.promptpay_id) AS recipientPromptpayId,
@@ -213,6 +213,7 @@ export async function readEvents(db, uuid, ownerId) {
       ageGroupName: row.ageGroupName ?? null,
       genderName: row.genderName ?? "",
       nid: row.nid ?? "",
+      tel: row.tel ?? "",
       slipId: row.slipId == null ? null : String(row.slipId),
       accessories: chosenAcc,
       accessoriesSummary,
