@@ -153,40 +153,80 @@ async function listDataPacks(db, memberId) {
 }
 
 async function listMyRegistrations(db, memberId) {
-  return db.execute(
-    `SELECT r.evt_regis_id AS id, e.evt_uuid AS eventId, e.evt_name AS eventTitle,
-      DATE_FORMAT(DATE_ADD(ed.start_at, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS eventStartsAt,
-      l.locate_name AS location,
-      i.evt_item_id AS distanceId, i.distance, i.price,
-      ag.group_name AS ageGroupName,
-      r.bib_number AS bibNumber, r.regis_status AS registrationStatus,
-      CONCAT(dp.firstname, ' ', dp.lastname) AS athleteName,
-      p.amount, ps.status AS paymentStatus,
-      CASE
-        WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
-        WHEN ed.regis_start IS NOT NULL AND UTC_TIMESTAMP() < ed.regis_start THEN 'UPCOMING'
-        WHEN ed.regis_end IS NOT NULL AND UTC_TIMESTAMP() > ed.regis_end THEN 'CLOSED'
-        ELSE 'OPEN'
-      END AS registrationState,
-      DATE_FORMAT(r.create_at, '%Y-%m-%dT%H:%i:%sZ') AS registeredAt
-    FROM Event_Regis r
-    JOIN Member_DataPack dp ON dp.memdp_id = r.memdp_id
-    JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
-    JOIN \`Event\` e ON e.evt_id = i.evt_id
-    LEFT JOIN Event_Item_AgeGroup ag ON ag.age_group_id = r.age_group_id
-    LEFT JOIN Event_Detail ed ON ed.evt_id = e.evt_id
-    LEFT JOIN Location l ON l.locate_id = ed.locate_id
-    LEFT JOIN (
-      SELECT event_regis_id, MAX(payment_id) AS payment_id
-      FROM Payment
-      GROUP BY event_regis_id
-    ) lp ON lp.event_regis_id = r.evt_regis_id
-    LEFT JOIN Payment p ON p.payment_id = lp.payment_id
-    LEFT JOIN Payment_Status ps ON ps.status_id = p.status_id
-    WHERE dp.mem_id = ?
-    ORDER BY r.evt_regis_id DESC`,
-    [memberId],
-  );
+  const [rows, accRows] = await Promise.all([
+    db.execute(
+      `SELECT r.evt_regis_id AS id, e.evt_uuid AS eventId, e.evt_name AS eventTitle,
+        DATE_FORMAT(DATE_ADD(ed.start_at, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS eventStartsAt,
+        l.locate_name AS location,
+        i.evt_item_id AS distanceId, i.distance, i.price,
+        ag.group_name AS ageGroupName,
+        r.bib_number AS bibNumber, r.regis_status AS registrationStatus,
+        CONCAT(dp.firstname, ' ', dp.lastname) AS athleteName,
+        p.amount, ps.status AS paymentStatus,
+        CASE
+          WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
+          WHEN ed.regis_start IS NOT NULL AND UTC_TIMESTAMP() < ed.regis_start THEN 'UPCOMING'
+          WHEN ed.regis_end IS NOT NULL AND UTC_TIMESTAMP() > ed.regis_end THEN 'CLOSED'
+          ELSE 'OPEN'
+        END AS registrationState,
+        DATE_FORMAT(r.create_at, '%Y-%m-%dT%H:%i:%sZ') AS registeredAt
+      FROM Event_Regis r
+      JOIN Member_DataPack dp ON dp.memdp_id = r.memdp_id
+      JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
+      JOIN \`Event\` e ON e.evt_id = i.evt_id
+      LEFT JOIN Event_Item_AgeGroup ag ON ag.age_group_id = r.age_group_id
+      LEFT JOIN Event_Detail ed ON ed.evt_id = e.evt_id
+      LEFT JOIN Location l ON l.locate_id = ed.locate_id
+      LEFT JOIN (
+        SELECT event_regis_id, MAX(payment_id) AS payment_id
+        FROM Payment
+        GROUP BY event_regis_id
+      ) lp ON lp.event_regis_id = r.evt_regis_id
+      LEFT JOIN Payment p ON p.payment_id = lp.payment_id
+      LEFT JOIN Payment_Status ps ON ps.status_id = p.status_id
+      WHERE dp.mem_id = ?
+      ORDER BY r.evt_regis_id DESC`,
+      [memberId],
+    ),
+    db.execute(
+      `SELECT ra.evt_regis_id AS regisId, a.acc_name AS name,
+        t.acc_type_name AS typeName, s.size_name AS sizeName, ra.quantity
+      FROM Regis_Item_Acc ra
+      JOIN Event_Regis r ON r.evt_regis_id = ra.evt_regis_id
+      JOIN Member_DataPack dp ON dp.memdp_id = r.memdp_id
+      JOIN Event_Item_Acc a ON a.evt_item_acc_id = ra.evt_item_acc_id
+      LEFT JOIN Acc_Type t ON t.acc_type_id = a.acc_type_id
+      LEFT JOIN Event_Item_Acc_Size ao ON ao.acc_size_id = ra.acc_size_id
+      LEFT JOIN Size s ON s.size_id = ao.size_id
+      WHERE dp.mem_id = ?
+      ORDER BY ra.regis_item_acc_id`,
+      [memberId],
+    ),
+  ]);
+
+  const accByRegis = new Map();
+  for (const acc of accRows) {
+    const rKey = String(acc.regisId);
+    if (!accByRegis.has(rKey)) accByRegis.set(rKey, []);
+    accByRegis.get(rKey).push({
+      name: acc.name,
+      typeName: acc.typeName ?? "",
+      sizeName: acc.sizeName ?? null,
+      quantity: Number(acc.quantity || 1),
+    });
+  }
+
+  return rows.map((row) => {
+    const accessories = accByRegis.get(String(row.id)) ?? [];
+    const accessoriesSummary = accessories
+      .map((item) => (item.sizeName ? `${item.name} (${item.sizeName})` : item.name))
+      .join(", ");
+    return {
+      ...row,
+      accessories,
+      accessoriesSummary,
+    };
+  });
 }
 
 export async function handleMemberArea(db, request, member, subpath) {

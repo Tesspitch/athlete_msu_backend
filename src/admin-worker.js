@@ -1,6 +1,7 @@
 import { handleAdminEvents } from "./modules/admin/admin-events.js";
 import { handleAdminMembers } from "./modules/admin/admin-members.js";
 import { handleAdminPromptPay } from "./modules/admin/admin-promptpay.js";
+import { handleAdminAccTypes } from "./modules/admin/admin-acc-types.js";
 import { createPromptPayQr } from "./modules/payment/promptpay.js";
 import { handleEventRegister, handleRegistrationPay } from "./modules/event/register-api.js";
 import { handleAdminHome, handlePublicHome } from "./modules/cms/home-cms.js";
@@ -216,6 +217,9 @@ async function handleRequest(request, env, createConnection) {
           if (pathname === "/api/admin/promptpay" || pathname.startsWith("/api/admin/promptpay/")) {
             return await handleAdminPromptPay(request, db, member, pathname.slice("/api/admin/promptpay".length));
           }
+          if (pathname === "/api/admin/acc-types" || pathname.startsWith("/api/admin/acc-types/")) {
+            return await handleAdminAccTypes(request, db, member, pathname.slice("/api/admin/acc-types".length));
+          }
           return await handleAdminEvents(request, env, db, member);
         }
 
@@ -247,7 +251,7 @@ async function handleRequest(request, env, createConnection) {
           if (!row.promptpayId) {
             return apiJson({ message: "กิจกรรมนี้ยังไม่ได้ผูกบัญชีพร้อมเพย์ผู้รับ กรุณาติดต่อผู้จัดงาน" }, 404);
           }
-          if (!row.isActive) {
+          if (Number(row.isActive) !== 1) {
             return apiJson({ message: "บัญชีพร้อมเพย์ของกิจกรรมนี้ถูกปิดใช้งาน" }, 404);
           }
           const qr = createPromptPayQr({ PROMPTPAY_RECIPIENT_ID: row.promptpayId }, amountSatang);

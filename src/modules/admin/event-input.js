@@ -210,15 +210,11 @@ export function normalizeEvent(input) {
               throw new AdminInputError("เลือกประเภทของที่ระลึกจากข้อมูลหลัก");
             const sizes = [
               ...new Set(
-                entries(accessory.sizes, 50).map((size) =>
+                entries(accessory.sizes ?? [], 50).map((size) =>
                   text(size, 20, "ชื่อไซส์"),
                 ),
               ),
             ];
-            if (!sizes.length)
-              throw new AdminInputError(
-                "ระบุไซส์ของที่ระลึกอย่างน้อยหนึ่งรายการ",
-              );
             return {
               id: childId(accessory.id),
               name: text(accessory.name, 150, "ชื่อของที่ระลึก"),
@@ -259,6 +255,12 @@ export function normalizeEvent(input) {
     (!Number.isInteger(promptpayRecipientId) || promptpayRecipientId < 1)
   ) {
     throw new AdminInputError("บัญชีรับเงินพร้อมเพย์ไม่ถูกต้อง");
+  }
+  const hasPaidDistance = distances.some((d) => Number(d.price) > 0);
+  if (input.status === "PUBLISHED" && hasPaidDistance && promptpayRecipientId === null) {
+    throw new AdminInputError(
+      "กิจกรรมที่มีระยะค่าสมัครมากกว่า 0 บาท ต้องเลือกบัญชีพร้อมเพย์ที่เปิดใช้งานก่อนเผยแพร่",
+    );
   }
 
   return {

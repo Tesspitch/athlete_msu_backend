@@ -50,7 +50,7 @@ export async function readEvents(db, uuid, ownerId) {
     params.push(ownerId);
   }
   const where = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
-  const [events, distances, ageGroups, accessories, registrations] = await Promise.all([
+  const [events, distances, ageGroups, accessories, registrations, regisAccessories] = await Promise.all([
     db.execute(eventSelect + where + " ORDER BY e.evt_id DESC", params),
     db.execute(
       `SELECT i.evt_id, i.evt_item_id AS id, i.distance AS name, i.price, i.capacity
@@ -77,6 +77,8 @@ export async function readEvents(db, uuid, ownerId) {
         r.bib_number AS bibNumber, ag.group_name AS ageGroupName,
         CONCAT(m.firstname, ' ', m.lastname) AS name, m.nid, g.gender_name AS genderName,
         ps.status AS paymentStatus, p.amount,
+        COALESCE(ppr.display_name, epr.display_name) AS recipientName,
+        COALESCE(ppr.promptpay_id, epr.promptpay_id) AS recipientPromptpayId,
         s.slip_id AS slipId, s.status AS slipStatus,
         DATE_FORMAT(s.create_at, '%Y-%m-%dT%H:%i:%sZ') AS slipUploadedAt
       FROM Event_Regis r JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
@@ -87,10 +89,26 @@ export async function readEvents(db, uuid, ownerId) {
         ON lp.event_regis_id = r.evt_regis_id
       LEFT JOIN Payment p ON p.payment_id = lp.payment_id
       LEFT JOIN Payment_Status ps ON ps.status_id = p.status_id
+      LEFT JOIN PromptPay_Recipient ppr ON ppr.promptpay_recipient_id = p.promptpay_recipient_id
+      LEFT JOIN PromptPay_Recipient epr ON epr.promptpay_recipient_id = e.promptpay_recipient_id
       LEFT JOIN (SELECT payment_id, MAX(slip_id) AS slip_id FROM Slip GROUP BY payment_id) ls
         ON ls.payment_id = p.payment_id
       LEFT JOIN Slip s ON s.slip_id = ls.slip_id
       ${where} ORDER BY r.evt_regis_id DESC`,
+      params,
+    ),
+    db.execute(
+      `SELECT r.evt_regis_id AS regisId, a.acc_name AS name,
+        t.acc_type_name AS typeName, s.size_name AS sizeName, ra.quantity
+      FROM Regis_Item_Acc ra
+      JOIN Event_Regis r ON r.evt_regis_id = ra.evt_regis_id
+      JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
+      JOIN \`Event\` e ON e.evt_id = i.evt_id
+      JOIN Event_Item_Acc a ON a.evt_item_acc_id = ra.evt_item_acc_id
+      LEFT JOIN Acc_Type t ON t.acc_type_id = a.acc_type_id
+      LEFT JOIN Event_Item_Acc_Size ao ON ao.acc_size_id = ra.acc_size_id
+      LEFT JOIN Size s ON s.size_id = ao.size_id
+      ${where} ORDER BY ra.regis_item_acc_id`,
       params,
     ),
   ]);
@@ -162,17 +180,42 @@ export async function readEvents(db, uuid, ownerId) {
     }
     if (size_name) mappedAccessories.get(id).sizes.push(size_name);
   }
-  for (const { evt_id, ...row } of registrations) {
+  const accByRegisId = new Map();
+  for (const row of regisAccessories) {
+    const rKey = String(row.regisId);
+    if (!accByRegisId.has(rKey)) accByRegisId.set(rKey, []);
+    accByRegisId.get(rKey).push({
+      name: row.name,
+      typeName: row.typeName ?? "",
+      sizeName: row.sizeName ?? null,
+      quantity: Number(row.quantity || 1),
+    });
+  }
+  for (const { evt_id, recipientPromptpayId, ...row } of registrations) {
+    const rId = String(row.id);
+    const chosenAcc = accByRegisId.get(rId) ?? [];
+    const accessoriesSummary = chosenAcc
+      .map((item) => (item.sizeName ? `${item.name} (${item.sizeName})` : item.name))
+      .join(", ");
+    const rawPid = String(recipientPromptpayId ?? "").trim();
+    const recipientMasked =
+      rawPid.length >= 4
+        ? `${"•".repeat(Math.max(0, rawPid.length - 4))}${rawPid.slice(-4)}`
+        : rawPid || null;
     mappedEvents.get(String(evt_id))?.registrations.push({
       ...row,
-      id: String(row.id),
+      id: rId,
       distanceId: String(row.distanceId),
       amount: String(row.amount ?? "—"),
+      recipientName: row.recipientName ?? null,
+      recipientMasked,
       bibNumber: String(row.bibNumber ?? "").trim() || null,
       ageGroupName: row.ageGroupName ?? null,
       genderName: row.genderName ?? "",
       nid: row.nid ?? "",
       slipId: row.slipId == null ? null : String(row.slipId),
+      accessories: chosenAcc,
+      accessoriesSummary,
     });
   }
   return [...mappedEvents.values()];

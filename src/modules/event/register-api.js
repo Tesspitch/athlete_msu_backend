@@ -24,6 +24,18 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
   const acceptedTerms = String(form.get("acceptedTerms") ?? "") === "true";
   const payLater = String(form.get("payLater") ?? "") === "true";
   const slipEntry = form.get("slip");
+  let selectedSizesMap = {};
+  const rawSelectedSizes = form.get("selectedSizes");
+  if (typeof rawSelectedSizes === "string" && rawSelectedSizes.trim()) {
+    try {
+      const parsedSizes = JSON.parse(rawSelectedSizes);
+      if (parsedSizes && typeof parsedSizes === "object" && !Array.isArray(parsedSizes)) {
+        selectedSizesMap = parsedSizes;
+      }
+    } catch {
+      return apiJson({ message: "ข้อมูลไซส์ของที่ระลึกไม่ถูกต้อง" }, 400);
+    }
+  }
 
   if (!integerId.test(distanceId)) {
     return apiJson({ message: "กรุณาเลือกระยะวิ่ง" }, 400);
@@ -36,10 +48,13 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
   }
 
   try {
-    const [eventRows, distanceRows, profileRows, ageGroupRows] = await Promise.all([
+    const [eventRows, distanceRows, profileRows, ageGroupRows, accessoryRows] = await Promise.all([
       db.execute(
         `SELECT e.evt_id AS id, e.evt_name AS title, e.event_status AS status,
           e.promptpay_recipient_id AS promptpayRecipientId,
+          pr.display_name AS recipientDisplayName,
+          pr.promptpay_id AS recipientPromptpayId,
+          pr.is_active AS recipientIsActive,
           COALESCE(d.age_calc_rule, 'YEAR_DIFF') AS ageCalcRule,
           DATE_FORMAT(DATE_ADD(d.start_at, INTERVAL 7 HOUR), '%Y-%m-%dT%H:%i') AS startsAt,
           CASE
@@ -50,6 +65,7 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
           END AS registrationState
         FROM \`Event\` e
         JOIN Event_Detail d ON d.evt_id = e.evt_id
+        LEFT JOIN PromptPay_Recipient pr ON pr.promptpay_recipient_id = e.promptpay_recipient_id
         WHERE e.evt_uuid = ? LIMIT 1`,
         [eventUuid],
       ),
@@ -75,6 +91,18 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
         ORDER BY ag.sort_order, ag.age_group_id`,
         [eventUuid, distanceId],
       ),
+      db.execute(
+        `SELECT a.evt_item_acc_id AS accId, a.acc_name AS accName,
+          ao.acc_size_id AS accSizeId, s.size_name AS sizeName
+        FROM Event_Item_Acc a
+        JOIN Event_Item i ON i.evt_item_id = a.event_item_id
+        JOIN \`Event\` e ON e.evt_id = i.evt_id
+        LEFT JOIN Event_Item_Acc_Size ao ON ao.evt_item_acc_id = a.evt_item_acc_id
+        LEFT JOIN Size s ON s.size_id = ao.size_id
+        WHERE e.evt_uuid = ? AND a.event_item_id = ?
+        ORDER BY a.evt_item_acc_id, s.sort_order, s.size_id`,
+        [eventUuid, distanceId],
+      ),
     ]);
 
     const event = eventRows[0];
@@ -94,6 +122,40 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
     const profile = profileRows[0];
     if (!profile) {
       return apiJson({ message: "ไม่พบข้อมูลผู้สมัครในบัญชีของคุณ" }, 404);
+    }
+
+    const accById = new Map();
+    for (const row of accessoryRows) {
+      const key = String(row.accId);
+      if (!accById.has(key)) {
+        accById.set(key, { accId: Number(row.accId), name: row.accName, sizeMap: new Map() });
+      }
+      if (row.sizeName && row.accSizeId != null) {
+        accById.get(key).sizeMap.set(String(row.sizeName), Number(row.accSizeId));
+      }
+    }
+    const resolvedAccessories = [];
+    for (const acc of accById.values()) {
+      if (acc.sizeMap.size > 0) {
+        const chosen = typeof selectedSizesMap[String(acc.accId)] === "string"
+          ? selectedSizesMap[String(acc.accId)].trim()
+          : "";
+        if (!chosen || !acc.sizeMap.has(chosen)) {
+          return apiJson(
+            { message: `กรุณาเลือกไซส์สำหรับ “${acc.name}” ให้ถูกต้อง` },
+            400,
+          );
+        }
+        resolvedAccessories.push({
+          accId: acc.accId,
+          accSizeId: acc.sizeMap.get(chosen),
+        });
+      } else {
+        resolvedAccessories.push({
+          accId: acc.accId,
+          accSizeId: null,
+        });
+      }
     }
 
     const cleanNid = String(profile.nid || "").trim();
@@ -162,11 +224,21 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
       }
       const mimeType = imageTypes[ext];
 
+      const expectedRecipient =
+        Number(event.recipientIsActive) === 1 &&
+        (event.recipientPromptpayId || event.recipientDisplayName)
+          ? {
+              promptpayId: event.recipientPromptpayId,
+              displayName: event.recipientDisplayName,
+            }
+          : null;
+
       verification = await verifySlipWithSlipXPay(env, {
         bytes,
         mimeType,
         filename: `slip.${ext}`,
         expectedAmount: amount,
+        expectedRecipient,
       });
 
       if (verification.duplicate) {
@@ -187,6 +259,9 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
         );
       }
 
+      const needsManualRecipientReview = Boolean(
+        verification.slipAuthentic && verification.recipientMatches === false,
+      );
       const isTransientError =
         !verification.configured ||
         verification.reason === "REQUEST_ERROR" ||
@@ -196,15 +271,15 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
         slipStatus = "APPROVED";
         paymentStatusName = "PAID";
         regisStatus = "CONFIRMED";
-      } else if (!isTransientError) {
+      } else if (needsManualRecipientReview || isTransientError) {
+        slipStatus = "PENDING";
+        paymentStatusName = "UNDER_REVIEW";
+        regisStatus = "PENDING_PAYMENT";
+      } else {
         return apiJson(
           { message: "สลิปไม่ผ่านการตรวจสอบ กรุณาตรวจสอบรูปสลิปและแนบใหม่" },
           400,
         );
-      } else {
-        slipStatus = "PENDING";
-        paymentStatusName = "UNDER_REVIEW";
-        regisStatus = "PENDING_PAYMENT";
       }
 
       slipObjectKey = `slips/${crypto.randomUUID()}.${ext}`;
@@ -266,6 +341,14 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
       );
       registrationId = regisResult.lastInsertId;
 
+      for (const accItem of resolvedAccessories) {
+        await tx.execute(
+          `INSERT INTO Regis_Item_Acc (evt_regis_id, evt_item_acc_id, acc_size_id, quantity)
+           VALUES (?, ?, ?, 1)`,
+          [registrationId, accItem.accId, accItem.accSizeId],
+        );
+      }
+
       const verifyAtClause = paymentStatusName === "PAID" || paymentStatusName === "FREE" ? "UTC_TIMESTAMP()" : "NULL";
       const paymentResult = await tx.execute(
         `INSERT INTO Payment (event_regis_id, status_id, verify_by, amount, verify_at, promptpay_recipient_id)
@@ -304,6 +387,8 @@ export async function handleEventRegister(request, env, db, member, eventUuid) {
       message = "บันทึกใบสมัครเรียบร้อยแล้ว สามารถกลับมาชำระเงินได้ที่หน้าโปรไฟล์";
     } else if (paymentStatusName === "PAID") {
       message = "สลิปผ่านการตรวจสอบ ยืนยันการสมัครเรียบร้อยแล้ว";
+    } else if (verification?.recipientMatches === false) {
+      message = "ส่งใบสมัครและแนบสลิปเรียบร้อยแล้ว อยู่ระหว่างให้ผู้จัดงานตรวจสอบข้อมูลบัญชีผู้รับ";
     } else {
       message = "ส่งใบสมัครและแนบสลิปเรียบร้อยแล้ว อยู่ระหว่างรอตรวจสอบ";
     }
@@ -358,6 +443,9 @@ export async function handleRegistrationPay(request, env, db, member, registrati
         i.evt_id AS eventId,
         p.payment_id AS paymentId, p.amount, ps.status AS paymentStatus,
         e.promptpay_recipient_id AS promptpayRecipientId,
+        pr.display_name AS recipientDisplayName,
+        pr.promptpay_id AS recipientPromptpayId,
+        pr.is_active AS recipientIsActive,
         e.event_status AS eventStatus,
         CASE
           WHEN e.event_status <> 'PUBLISHED' THEN 'CLOSED'
@@ -370,6 +458,7 @@ export async function handleRegistrationPay(request, env, db, member, registrati
        JOIN Event_Item i ON i.evt_item_id = r.evt_item_id
        JOIN \`Event\` e ON e.evt_id = i.evt_id
        JOIN Event_Detail ed ON ed.evt_id = e.evt_id
+       LEFT JOIN PromptPay_Recipient pr ON pr.promptpay_recipient_id = e.promptpay_recipient_id
        LEFT JOIN (SELECT event_regis_id, MAX(payment_id) AS payment_id FROM Payment GROUP BY event_regis_id) lp
          ON lp.event_regis_id = r.evt_regis_id
        LEFT JOIN Payment p ON p.payment_id = lp.payment_id
@@ -404,11 +493,21 @@ export async function handleRegistrationPay(request, env, db, member, registrati
     }
     const mimeType = imageTypes[ext];
 
+    const expectedRecipient =
+      Number(row.recipientIsActive) === 1 &&
+      (row.recipientPromptpayId || row.recipientDisplayName)
+        ? {
+            promptpayId: row.recipientPromptpayId,
+            displayName: row.recipientDisplayName,
+          }
+        : null;
+
     const verification = await verifySlipWithSlipXPay(env, {
       bytes,
       mimeType,
       filename: `slip.${ext}`,
       expectedAmount: amount,
+      expectedRecipient,
     });
     if (verification.duplicate) {
       return apiJson(
@@ -428,12 +527,15 @@ export async function handleRegistrationPay(request, env, db, member, registrati
       );
     }
 
+    const needsManualRecipientReview = Boolean(
+      verification.slipAuthentic && verification.recipientMatches === false,
+    );
     const isTransientError =
       !verification.configured ||
       verification.reason === "REQUEST_ERROR" ||
       String(verification.reason || "").startsWith("HTTP_5");
 
-    if (!verification.verified && !isTransientError) {
+    if (!verification.verified && !needsManualRecipientReview && !isTransientError) {
       return apiJson(
         { message: "สลิปไม่ผ่านการตรวจสอบ กรุณาตรวจสอบรูปสลิปและแนบใหม่" },
         400,
@@ -464,11 +566,14 @@ export async function handleRegistrationPay(request, env, db, member, registrati
 
       let paymentId = row.paymentId;
       const verifyAtClause = paymentStatusName === "PAID" ? "UTC_TIMESTAMP()" : "NULL";
+      const recipientIdParam =
+        row.promptpayRecipientId == null ? null : Number(row.promptpayRecipientId);
       if (paymentId) {
         await tx.execute(
-          `UPDATE Payment SET status_id = ?, verify_by = NULL, verify_at = ${verifyAtClause}
+          `UPDATE Payment
+           SET status_id = ?, verify_by = NULL, verify_at = ${verifyAtClause}, promptpay_recipient_id = COALESCE(?, promptpay_recipient_id)
            WHERE payment_id = ?`,
-          [statusRows[0].status_id, paymentId],
+          [statusRows[0].status_id, recipientIdParam, paymentId],
         );
       } else {
         const payResult = await tx.execute(
@@ -478,7 +583,7 @@ export async function handleRegistrationPay(request, env, db, member, registrati
             registrationId,
             statusRows[0].status_id,
             amount.toFixed(2),
-            row.promptpayRecipientId == null ? null : Number(row.promptpayRecipientId),
+            recipientIdParam,
           ],
           { fullResult: true },
         );
@@ -512,9 +617,12 @@ export async function handleRegistrationPay(request, env, db, member, registrati
       throw error;
     }
 
-    const message = paymentStatusName === "PAID"
-      ? "สลิปผ่านการตรวจสอบ ยืนยันการสมัครเรียบร้อยแล้ว"
-      : "ส่งสลิปเรียบร้อยแล้ว อยู่ระหว่างรอตรวจสอบ";
+    const message =
+      paymentStatusName === "PAID"
+        ? "สลิปผ่านการตรวจสอบ ยืนยันการสมัครเรียบร้อยแล้ว"
+        : verification.recipientMatches === false
+          ? "ส่งสลิปเรียบร้อยแล้ว อยู่ระหว่างให้ผู้จัดงานตรวจสอบข้อมูลบัญชีผู้รับ"
+          : "ส่งสลิปเรียบร้อยแล้ว อยู่ระหว่างรอตรวจสอบ";
 
     return apiJson({
       registrationId: String(registrationId),
