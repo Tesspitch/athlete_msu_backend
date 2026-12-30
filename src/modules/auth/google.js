@@ -1,11 +1,11 @@
 import { randomToken } from "./password.js";
 import { apiJson, isLocalPreview } from "./request-security.js";
-import { isAdmin, sessionSecret, startSession } from "./sessions.js";
+import { canManageEvents, sessionSecret, startSession } from "./sessions.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const stateCookieBase = "msu_google_oauth";
-const allowedReturnPaths = new Set(["/", "/admin/", "/register/"]);
+const allowedReturnPaths = new Set(["/", "/admin/", "/register/", "/events/", "/account/"]);
 
 function base64UrlEncode(bytes) {
   let binary = "";
@@ -288,7 +288,7 @@ export async function handleGoogleAuth(db, request, env, action) {
         ? savedState.returnOrigin
         : resolveFrontendOrigin(request, env);
     const finalPath =
-      nextPath.startsWith("/admin/") && !isAdmin(member) ? "/" : nextPath;
+      nextPath.startsWith("/admin/") && !canManageEvents(member) ? "/" : nextPath;
     const headers = new Headers({
       Location: `${targetOrigin}${finalPath}`,
       "Cache-Control": "no-store",

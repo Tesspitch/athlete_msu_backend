@@ -11,6 +11,27 @@ import {
 } from "./sessions.js";
 
 const maxBody = 8192;
+const encoder = new TextEncoder();
+
+function isTurnstileConfigured(env) {
+  return Boolean(
+    env?.TURNSTILE_SITE_KEY?.trim() && env?.TURNSTILE_SECRET_KEY?.trim(),
+  );
+}
+
+function allowedTurnstileHostnames(request, env) {
+  const hosts = new Set([new URL(request.url).hostname]);
+  const origins = (env?.APP_ORIGIN ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const origin of origins) {
+    try {
+      hosts.add(new URL(origin).hostname);
+    } catch {}
+  }
+  return hosts;
+}
 
 async function limitAttempts(db, request, env, username) {
   const ip = isLocalPreview(request, env)
@@ -45,26 +66,19 @@ async function limitAttempts(db, request, env, username) {
 }
 
 async function verifyTurnstile(request, env, token, action) {
-  if (
-    isLocalPreview(request, env) &&
-    !env.TURNSTILE_SECRET_KEY &&
-    !env.TURNSTILE_SITE_KEY
-  )
-    return true;
-  if (
-    !env.TURNSTILE_SECRET_KEY ||
-    !env.TURNSTILE_SITE_KEY ||
-    typeof token !== "string" ||
-    !token ||
-    token.length > 2048
-  )
+  // Turnstile is optional: if both keys are not configured, skip challenge check
+  // (Origin check + IP/username rate limiting remain enforced).
+  if (!isTurnstileConfigured(env)) return true;
+
+  if (typeof token !== "string" || !token || token.length > 2048) {
     return false;
+  }
   const response = await fetch(
     "https://challenges.cloudflare.com/turnstile/v0/siteverify",
     {
       method: "POST",
       body: new URLSearchParams({
-        secret: env.TURNSTILE_SECRET_KEY,
+        secret: env.TURNSTILE_SECRET_KEY.trim(),
         response: token,
       }),
       signal: AbortSignal.timeout(8000),
@@ -72,31 +86,41 @@ async function verifyTurnstile(request, env, token, action) {
   );
   if (!response.ok) return false;
   const result = await response.json();
+  const allowedHosts = allowedTurnstileHostnames(request, env);
   return (
     result.success === true &&
     result.action === action &&
-    result.hostname === new URL(request.url).hostname
+    (!result.hostname || allowedHosts.has(result.hostname))
   );
 }
 
 export async function readSmallJson(request, max = maxBody) {
-  const length = Number(request.headers.get("Content-Length"));
   const contentType = request.headers.get("Content-Type") ?? "";
-  if (
-    !/^application\/json(?:;|$)/i.test(contentType) ||
-    !Number.isInteger(length) ||
-    length < 1 ||
-    length > max
-  ) {
+  if (!/^application\/json(?:;|$)/i.test(contentType)) {
     return null;
   }
-  return request.json().catch(() => null);
+  const rawLenHeader = request.headers.get("Content-Length");
+  if (rawLenHeader !== null) {
+    const length = Number(rawLenHeader);
+    if (!Number.isInteger(length) || length < 1 || length > max) {
+      return null;
+    }
+  }
+  try {
+    const text = await request.text();
+    if (!text || encoder.encode(text).length > max) return null;
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 export async function handleAuth(db, request, env, action) {
   if (action === "config" && request.method === "GET") {
     return apiJson({
-      turnstileSiteKey: env.TURNSTILE_SITE_KEY || null,
+      turnstileSiteKey: isTurnstileConfigured(env)
+        ? env.TURNSTILE_SITE_KEY.trim()
+        : null,
       googleEnabled: isGoogleConfigured(env),
     });
   }
@@ -121,12 +145,6 @@ export async function handleAuth(db, request, env, action) {
   if (!["login", "register"].includes(action) || request.method !== "POST") {
     return apiJson({ message: "ไม่พบเส้นทาง" }, 404);
   }
-  if (
-    !isLocalPreview(request, env) &&
-    (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY)
-  ) {
-    return apiJson({ message: "ระบบยืนยันตัวตนยังตั้งค่าไม่ครบ" }, 503);
-  }
 
   const input = await readSmallJson(request);
   const username =
@@ -138,9 +156,9 @@ export async function handleAuth(db, request, env, action) {
     !/^[a-z0-9][a-z0-9_.@+-]{2,63}$/.test(username) ||
     typeof password !== "string" ||
     password.length === 0 ||
-    new TextEncoder().encode(password).length > 128
+    encoder.encode(password).length > 128
   ) {
-    return apiJson({ message: "ตรวจรูปแบบชื่อผู้ใช้และรหัสผ่าน" }, 400);
+    return apiJson({ message: "กรุณาตรวจสอบรูปแบบอีเมลและรหัสผ่าน" }, 400);
   }
   if (await limitAttempts(db, request, env, username)) {
     return apiJson({ message: "ลองหลายครั้งเกินไป กรุณารอสักครู่" }, 429, {
@@ -156,12 +174,18 @@ export async function handleAuth(db, request, env, action) {
 
   if (action === "register") {
     const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name || name.length > 150) {
+      return apiJson(
+        { message: "กรุณากรอกชื่อที่แสดง (ไม่เกิน 150 ตัวอักษร)" },
+        400,
+      );
+    }
     const meetsPasswordPolicy =
       [...password].length >= 8 &&
       /[a-z]/.test(password) &&
       /[A-Z]/.test(password) &&
       /[0-9]/.test(password);
-    if (!name || name.length > 150 || !meetsPasswordPolicy) {
+    if (!meetsPasswordPolicy) {
       return apiJson(
         {
           message:
@@ -189,7 +213,10 @@ export async function handleAuth(db, request, env, action) {
         /\b1062\b|ER_DUP_ENTRY|Duplicate entry/i.test(errorText);
       if (isDuplicate) {
         return apiJson(
-          { message: "อีเมลนี้มีบัญชีอยู่แล้ว กรุณาเข้าสู่ระบบหรือใช้อีเมลอื่น" },
+          {
+            message:
+              "อีเมลนี้มีบัญชีอยู่แล้ว กรุณาเข้าสู่ระบบ (หากเคยใช้ Google ให้กดปุ่ม “เข้าสู่ระบบด้วย Google”)",
+          },
           409,
         );
       }
@@ -218,9 +245,26 @@ export async function handleAuth(db, request, env, action) {
     [username],
   );
   const member = rows.length === 1 ? rows[0] : null;
+  if (member && typeof member.password_hash === "string" && member.password_hash.startsWith("!google:")) {
+    // Perform constant-time dummy hash before returning
+    await verifyPassword(password, "");
+    return apiJson(
+      { message: "อีเมลนี้สมัครผ่าน Google ไว้แล้ว กรุณากดปุ่ม “เข้าสู่ระบบด้วย Google”" },
+      401,
+    );
+  }
   const verified = await verifyPassword(password, member?.password_hash);
   if (!member || !verified)
-    return apiJson({ message: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง" }, 401);
+    return apiJson({ message: "อีเมลหรือรหัสผ่านไม่ถูกต้อง" }, 401);
+
+  // Seamlessly migrate legacy heavy scrypt hash to Worker-safe PBKDF2-SHA256 on successful login
+  if (typeof member.password_hash === "string" && member.password_hash.startsWith("scrypt$")) {
+    try {
+      const upgraded = await hashPassword(password);
+      await db.execute("UPDATE Member SET password_hash = ? WHERE mem_id = ?", [upgraded, member.id]);
+    } catch {}
+  }
+
   return apiJson(
     {
       name: member.name,
