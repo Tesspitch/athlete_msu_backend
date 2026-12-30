@@ -155,7 +155,7 @@ async function handleRequest(request, env, createConnection) {
       const master = /^\/api\/master\/(options|districts|subdistricts)$/.exec(
         pathname,
       );
-      const memberArea = /^\/api\/me\/(profile|registrations|datapacks(?:\/[1-9][0-9]*)?)$/.exec(
+      const memberArea = /^\/api\/me\/(account|profile|registrations|datapacks(?:\/[1-9][0-9]*)?)$/.exec(
         pathname,
       );
       const admin = pathname.startsWith("/api/admin/");
