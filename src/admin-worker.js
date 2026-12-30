@@ -200,7 +200,7 @@ async function handleRequest(request, env, createConnection) {
         } else if (!member) {
           return apiJson({ message: "กรุณาเข้าสู่ระบบ" }, 401);
         }
-        if (memberArea) return await handleMemberArea(db, request, member, memberArea[1]);
+        if (memberArea) return await handleMemberArea(db, request, member, memberArea[1], env);
         if (regisPay) return await handleRegistrationPay(request, env, db, member, regisPay[1]);
         if (regisCancel) {
           if (request.method !== "POST")

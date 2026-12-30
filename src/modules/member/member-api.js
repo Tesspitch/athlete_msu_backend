@@ -1,5 +1,7 @@
 import { apiJson } from "../auth/request-security.js";
 import { readSmallJson } from "../auth/auth-api.js";
+import { randomToken } from "../auth/password.js";
+import { sessionCookie } from "../auth/sessions.js";
 
 const masterCacheTtlMs = 24 * 60 * 60 * 1000;
 const masterCacheHeaders = {
@@ -244,7 +246,160 @@ async function listMyRegistrations(db, memberId) {
   });
 }
 
-export async function handleMemberArea(db, request, member, subpath) {
+export async function handleMemberArea(db, request, member, subpath, env = {}) {
+  if (subpath === "account" && request.method === "DELETE") {
+    const input = await readSmallJson(request);
+    const confirmText =
+      typeof input?.confirmText === "string"
+        ? input.confirmText.trim().toLowerCase()
+        : "";
+    if (confirmText !== "confirm") {
+      return apiJson(
+        { message: 'กรุณาพิมพ์คำว่า "confirm" เพื่อยืนยันการลบบัญชี' },
+        400,
+      );
+    }
+    if (member.roleName === "ADMIN") {
+      return apiJson(
+        {
+          message:
+            "ไม่สามารถลบบัญชีผู้ดูแลระบบ (ADMIN) จากหน้านี้ได้ กรุณาให้ผู้ดูแลรายอื่นดำเนินการ",
+        },
+        403,
+      );
+    }
+
+    const tx = await db.begin();
+    let deletionMode = "deleted";
+    try {
+      const [activeEvent] = await tx.execute(
+        `SELECT e.evt_id
+         FROM \`Event\` e
+         JOIN Event_Item i ON i.evt_id = e.evt_id
+         JOIN Event_Regis r ON r.evt_item_id = i.evt_item_id
+         WHERE e.mem_id = ?
+           AND e.event_status = 'PUBLISHED'
+           AND r.regis_status NOT IN ('CANCELLED', 'EXPIRED')
+         LIMIT 1`,
+        [member.id],
+      );
+      if (activeEvent) {
+        await tx.rollback().catch(() => {});
+        return apiJson(
+          {
+            message:
+              "บัญชีนี้มีกิจกรรมที่เปิดรับสมัครและมีผู้สมัครอยู่ กรุณาติดต่อผู้ดูแลระบบก่อนลบบัญชี",
+          },
+          409,
+        );
+      }
+
+      await tx.execute("DELETE FROM Member_Session WHERE mem_id = ?", [
+        member.id,
+      ]);
+
+      await tx.execute(
+        `DELETE ec FROM Emergency_Contact ec
+         JOIN Member_DataPack dp ON dp.memdp_id = ec.memdp_id
+         WHERE dp.mem_id = ?`,
+        [member.id],
+      );
+
+      await tx.execute(
+        `DELETE dp FROM Member_DataPack dp
+         LEFT JOIN Event_Regis r ON r.memdp_id = dp.memdp_id
+         WHERE dp.mem_id = ? AND r.evt_regis_id IS NULL`,
+        [member.id],
+      );
+
+      const remainingPacks = await tx.execute(
+        "SELECT memdp_id FROM Member_DataPack WHERE mem_id = ?",
+        [member.id],
+      );
+      if (remainingPacks.length > 0) {
+        await tx.execute(
+          `UPDATE Member_DataPack
+           SET firstname = 'ผู้ใช้ที่ลบบัญชี',
+               lastname = '',
+               nid = '',
+               tel = '',
+               email = NULL,
+               addr_1 = '-',
+               addr_2 = NULL
+           WHERE mem_id = ?`,
+          [member.id],
+        );
+      }
+
+      const [evtRef] = await tx.execute(
+        "SELECT 1 AS hit FROM `Event` WHERE mem_id = ? LIMIT 1",
+        [member.id],
+      );
+      const [trackRef] = await tx.execute(
+        "SELECT 1 AS hit FROM Event_Track WHERE create_by = ? LIMIT 1",
+        [member.id],
+      );
+      const [payRef] = await tx.execute(
+        "SELECT 1 AS hit FROM Payment WHERE verify_by = ? LIMIT 1",
+        [member.id],
+      );
+      const [ppRef] = await tx.execute(
+        "SELECT 1 AS hit FROM PromptPay_Recipient WHERE created_by = ? LIMIT 1",
+        [member.id],
+      );
+
+      const hasRefs = Boolean(
+        remainingPacks.length || evtRef || trackRef || payRef || ppRef,
+      );
+
+      if (!hasRefs) {
+        await tx.execute("DELETE FROM Member WHERE mem_id = ?", [member.id]);
+        deletionMode = "deleted";
+      } else {
+        const anonTag = `${member.id}_${randomToken().slice(0, 16)}`;
+        await tx.execute(
+          "UPDATE PromptPay_Recipient SET is_active = 0 WHERE created_by = ?",
+          [member.id],
+        );
+        await tx.execute(
+          `UPDATE Member
+           SET mem_name = 'บัญชีที่ถูกลบ',
+               username = ?,
+               password_hash = ?
+           WHERE mem_id = ?`,
+          [`deleted_${anonTag}`, `!deleted:${randomToken()}`, member.id],
+        );
+        deletionMode = "anonymized";
+      }
+
+      await tx.commit();
+    } catch (error) {
+      await tx.rollback().catch(() => {});
+      console.error(
+        "[member-delete] failed:",
+        error?.code ?? "",
+        error?.message ?? String(error),
+      );
+      return apiJson(
+        { message: "ลบบัญชีไม่สำเร็จ กรุณาลองใหม่อีกครั้ง" },
+        503,
+      );
+    }
+
+    return apiJson(
+      {
+        ok: true,
+        mode: deletionMode,
+        message:
+          deletionMode === "deleted"
+            ? "ลบบัญชีและข้อมูลส่วนตัวของคุณเรียบร้อยแล้ว"
+            : "ปิดบัญชีและลบข้อมูลส่วนตัวของคุณเรียบร้อยแล้ว (เก็บเฉพาะข้อมูลสถิติการแข่งขันที่จำเป็นโดยไม่ระบุตัวตน)",
+      },
+      200,
+      { "Set-Cookie": sessionCookie(request, env, "", 0) },
+    );
+  }
+
   if (subpath === "profile") {
     if (request.method === "GET") {
       const [row] = await db.execute(
